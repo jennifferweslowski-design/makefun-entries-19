@@ -1,35 +1,32 @@
-"""Write a 30 g inspired-by citrus-woody perfume recipe."""
+"""Write an original mahogany-teakwood inspired candle recipe."""
 
 import os
 
-OILS = {
-    "lemon": 0.9,
-    "grapefruit": 1.2,
-    "mint": 0.2,
-    "ginger": 0.5,
-    "cedarwood": 1.5,
-    "sandalwood": 1.2,
-    "incense": 0.5,
+WAX_G = 200.0
+NOTES_G = {
+    "mahogany": 8.0,
+    "black teakwood": 6.0,
+    "dark oak": 4.0,
+    "frosted lavender": 2.0,
 }
-ALCOHOL_G = 24.0
 
-RECIPE = """Citrus-Woody Kitchen Perfume (30 g, original inspired-by blend)
-Weigh into a glass bottle: lemon 0.9 g, grapefruit 1.2 g, mint 0.2 g, ginger 0.5 g, cedarwood 1.5 g, sandalwood 1.2 g, incense 0.5 g (6.0 g oils). Add 24.0 g perfumer's alcohol: 30.0 g total, 20% fragrance.
-1. Add cedarwood, sandalwood and incense first, then ginger, mint, lemon and grapefruit; swirl 30 seconds.
-2. Pour in the alcohol away from any flame, cap tightly, shake gently for 1 minute, and label with the date.
-3. Macerate 14 days in a dark cupboard, shaking once daily; rest 2 more days, then decant into a spray bottle, leaving any sediment behind. The bright citrus settles over the dry cedar-incense base.
-Patch test: dab a little on the inner elbow, wait 24 hours, and do not wear it if redness or itching appears."""
+RECIPE = """Mahogany Woods Candle (original inspired-by blend, one 80 mm jar)
+You need: 200 g soy wax flakes, 20 g fragrance oils total, and one CD-18 cotton wick (about 2 g). Blend the fragrance from the public notes: mahogany 8 g, black teakwood 6 g, dark oak 4 g, frosted lavender 2 g. Wax plus fragrance makes 220 g of pourable candle (10 g fragrance per 100 g wax).
+1. Stick the wick to the jar centre and hold it straight with a peg.
+2. Melt the wax in a jug standing in hot water until it reaches 70 C; never heat it over a direct flame.
+3. Cool to 60 C, stir in the fragrance blend for 2 full minutes.
+4. At 50-55 C pour slowly into the jar, tap out bubbles, and leave undisturbed 24 hours. Trim the wick to 5 mm.
+Cure 10 days before first burn so deep woods settle under the cool lavender; then let the melt pool reach the edges (about 2 hours) to prevent tunnelling.
+Burn safety: burn on a heatproof surface, never leave it unattended, and stop when 10 mm of wax remains."""
 
 
 def main() -> None:
-    oil_total = round(sum(OILS.values()), 10)
-    assert oil_total == 6.0, oil_total
-    assert oil_total + ALCOHOL_G == 30.0
-    assert len(RECIPE) <= 800, len(RECIPE)
-    for note in OILS:
+    fragrance = sum(NOTES_G.values())
+    assert fragrance == 20.0
+    assert WAX_G + fragrance == 220.0
+    assert len(RECIPE) <= 1000, len(RECIPE)
+    for note in NOTES_G:
         assert note in RECIPE, note
-    assert RECIPE.rstrip().startswith("Citrus-Woody")
-    assert "Patch test:" in RECIPE.splitlines()[-1]
     try:
         os.makedirs("/output", exist_ok=True)
         target = "/output/entry.txt"
@@ -38,7 +35,7 @@ def main() -> None:
     with open(target, "w", encoding="utf-8") as handle:
         handle.write(RECIPE + "\n")
     print(RECIPE)
-    print(f"[{len(RECIPE)} chars, oils {oil_total} g]")
+    print(f"[{len(RECIPE)} chars]")
 
 
 if __name__ == "__main__":
