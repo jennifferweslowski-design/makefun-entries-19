@@ -1,198 +1,177 @@
-"""Pump.fun replay bot: small breakout trades, out before the dump.
+"""Sum of divisors for up to 128 integers below 2^62, fast.
 
-Protocol agent-fun/replay/v2. Ten SOL of paper capital, five positions
-at most, orders capped at 1% of real reserve, 20 distinct mints needed.
-This variant waits for a curve to break to a fresh high on accelerating
-buy volume from many wallets, risks about 0.12 SOL per idea, and takes
-a modest profit or a small loss quickly: on bonding curves the first
-violent reversal usually decides the trade, so holding for a moonshot
-mostly donates the round-trip fees back.
+Reads /input/<id>.in when present (otherwise stdin) and writes one
+sigma(X) per line to /output/<id>.out (otherwise stdout). Small
+factors are stripped by trial division, primality is decided by a
+deterministic Miller-Rabin test valid below 2^64, and stubborn
+composites are split with Brent's variant of Pollard's rho. Sigma is
+then the product over prime powers of (p**(e+1)-1)//(p-1).
 """
 
-import json
+import math
+import os
 import sys
-from collections import deque
+from collections import Counter
 
-SOL = 1_000_000_000
-
-
-class Curve:
-    __slots__ = ("born", "open_price", "price", "high", "reserve", "count",
-                 "wallets", "flow", "creator", "creator_left", "seen")
-
-    def __init__(self, slot, price, reserve, creator):
-        self.born = slot
-        self.open_price = price
-        self.price = price
-        self.high = price
-        self.reserve = reserve
-        self.count = 0
-        self.wallets = set()
-        self.flow = deque(maxlen=36)
-        self.creator = creator
-        self.creator_left = False
-        self.seen = slot
+# Deterministic Miller-Rabin bases for n < 2^64.
+BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
 
 
-class Trader:
-    def __init__(self):
-        self.curves = {}
-        self.traded = set()
-        self.waiting = set()
-        self.bought_at = {}
-        self.bought_price = {}
-        self.best_price = {}
-        self.serial = 0
-        self.first_slot = None
+def small_primes(limit=100000):
+    sieve = bytearray(b"\x01") * (limit + 1)
+    sieve[0:2] = b"\x00\x00"
+    for i in range(2, int(limit ** 0.5) + 1):
+        if sieve[i]:
+            step = i
+            start = i * i
+            sieve[start:limit + 1:step] = b"\x00" * ((limit - start) // step + 1)
+    return [i for i in range(limit + 1) if sieve[i]]
 
-    def ingest(self, ev):
-        mint = ev["mint"]
-        slot = int(ev.get("slot") or 0)
-        if ev["event"] == "CreateEvent":
-            if mint not in self.curves:
-                tokens = int(ev["virtual_token_reserves"]) or 1
-                self.curves[mint] = Curve(
-                    slot, int(ev["virtual_sol_reserves"]) / tokens,
-                    int(ev["real_sol_reserves"]), ev.get("creator"))
-            return
-        if ev["event"] != "TradeEvent":
-            return
-        tokens = int(ev["virtual_token_reserves"]) or 1
-        price = int(ev["virtual_sol_reserves"]) / tokens
-        curve = self.curves.get(mint)
-        if curve is None:
-            curve = Curve(slot, price, int(ev["real_sol_reserves"]),
-                          ev.get("creator"))
-            self.curves[mint] = curve
-        curve.price = price
-        curve.high = max(curve.high, price)
-        curve.reserve = int(ev["real_sol_reserves"])
-        curve.count += 1
-        curve.seen = slot
-        if ev["is_buy"]:
-            curve.wallets.add(ev["user"])
-        elif ev["user"] == curve.creator:
-            curve.creator_left = True
-        curve.flow.append(int(ev["sol_amount"]) if ev["is_buy"]
-                          else -int(ev["sol_amount"]))
 
-    def breakout(self, mint, slot):
-        c = self.curves[mint]
-        if mint in self.traded or mint in self.waiting or c.creator_left:
-            return False
-        if not (40 <= slot - c.born <= 7200):
-            return False
-        if not (8 * SOL <= c.reserve <= 55 * SOL):
-            return False
-        # If four hours pass short of the 20-mint guardrail, loosen the
-        # confirmation counts a little rather than fail the gate outright.
-        hungry = (self.first_slot is not None
-                  and slot - self.first_slot > 36000
-                  and len(self.traded) < 20)
-        if c.count < (9 if hungry else 14):
-            return False
-        if len(c.wallets) < (5 if hungry else 8) or c.open_price <= 0:
-            return False
-        run = c.price / c.open_price - 1.0
-        if not ((0.10 if hungry else 0.18) <= run <= 0.85):
-            return False
-        if c.price < 0.97 * c.high:  # must still be at the breakout
-            return False
-        flow = list(c.flow)
-        recent = flow[-12:]
-        earlier = flow[-24:-12]
-        buy_recent = sum(x for x in recent if x > 0)
-        sell_recent = -sum(x for x in recent if x < 0)
-        buy_earlier = sum(x for x in earlier if x > 0)
-        if buy_recent < SOL * 3 // 4:
-            return False
-        if buy_recent < 3 * max(1, sell_recent):
-            return False
-        if earlier and buy_recent < buy_earlier:
-            return False
-        return True
+PRIMES = small_primes()
+# Chunked primorials: one C-speed gcd per chunk tells us whether any
+# prime in that chunk divides the number, so trial division only runs
+# on chunks that actually hit. This strips every factor up to 100000
+# for a few microseconds per number.
+CHUNKS = []
+for _start in range(0, len(PRIMES), 512):
+    _group = PRIMES[_start:_start + 512]
+    _product = 1
+    for _p in _group:
+        _product *= _p
+    CHUNKS.append((_product, _group))
 
-    def act(self, msg):
-        slot = int(msg["slot"])
-        if self.first_slot is None:
-            self.first_slot = slot
-        for ev in msg["events"]:
-            self.ingest(ev)
-        for fill in msg["fills"]:
-            self.waiting.discard(fill["mint"])
-            if fill["status"] == "filled" and fill["side"] == "buy":
-                self.traded.add(fill["mint"])
-                self.bought_at[fill["mint"]] = slot
-                curve = self.curves.get(fill["mint"])
-                if curve:
-                    self.bought_price[fill["mint"]] = curve.price
-                    self.best_price[fill["mint"]] = curve.price
-        cash = int(msg["account"]["cash_lamports"])
-        held = {p["mint"]: int(p["token_amount"])
-                for p in msg["account"]["positions"]
-                if int(p["token_amount"]) > 0}
-        orders = []
-        for mint in sorted(held):
-            if mint in self.waiting:
-                continue
-            curve = self.curves.get(mint)
-            entry = self.bought_price.get(mint)
-            if curve is None or not entry:
-                continue
-            self.best_price[mint] = max(self.best_price.get(mint, entry),
-                                        curve.price)
-            gain = curve.price / entry - 1.0
-            fade = curve.price / self.best_price[mint] - 1.0
-            age = slot - self.bought_at.get(mint, slot)
-            flow = list(curve.flow)[-10:]
-            dumping = (-sum(x for x in flow if x < 0)
-                       > 2 * sum(x for x in flow if x > 0) + SOL // 5)
-            if gain >= 0.24 or gain <= -0.12 or fade <= -0.11 or age > 1500 \
-                    or (age > 200 and dumping):
-                self.serial += 1
-                self.waiting.add(mint)
-                orders.append({"side": "sell",
-                               "client_id": f"x{self.serial}", "mint": mint,
-                               "token_amount": str(held[mint]),
-                               "max_slippage_bps": 900})
-        if orders:
-            return orders
-        slots_free = 5 - len(held) - len(self.waiting)
-        if slots_free <= 0:
-            return orders
-        ranked = []
-        for mint, curve in self.curves.items():
-            if self.breakout(mint, slot):
-                ranked.append((len(curve.wallets) + curve.reserve / SOL, mint))
-        ranked.sort(reverse=True)
-        for _, mint in ranked[:slots_free]:
-            reserve = self.curves[mint].reserve
-            size = min(120_000_000, int(reserve * 0.008), cash // 10)
-            if size < 20_000_000:
-                continue
-            self.serial += 1
-            self.waiting.add(mint)
-            cash -= size
-            orders.append({"side": "buy", "client_id": f"y{self.serial}",
-                           "mint": mint, "quote_lamports": str(size),
-                           "max_slippage_bps": 700})
-        return orders
+
+def is_prime(n):
+    if n < 2:
+        return False
+    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n % p == 0:
+            return n == p
+    d = n - 1
+    r = 0
+    while d % 2 == 0:
+        d //= 2
+        r += 1
+    for a in BASES:
+        a %= n
+        if a == 0:
+            continue
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(r - 1):
+            x = (x * x) % n
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def pollard_brent(n):
+    """Return a nontrivial factor of composite n."""
+    if n % 2 == 0:
+        return 2
+    if n % 3 == 0:
+        return 3
+    y, c, m = 2, 1, 256
+    g, r, q = 1, 1, 1
+    gcd = math.gcd
+    while g == 1:
+        x = y
+        for _ in range(r):
+            y = (y * y + c) % n
+        k = 0
+        while k < r and g == 1:
+            ys = y
+            for _ in range(min(m, r - k)):
+                y = (y * y + c) % n
+                q = q * abs(x - y) % n
+            g = gcd(q, n)
+            k += m
+        r <<= 1
+        if r > (1 << 22):  # unlucky polynomial; restart with another
+            y, c, r, q = y + 1, c + 2, 1, 1
+    if g == n:
+        g = 1
+        while g == 1:
+            ys = (ys * ys + c) % n
+            g = gcd(abs(x - ys), n)
+        if g == n:
+            return pollard_brent(n)
+    return g
+
+
+def factor_into(n, out):
+    if n == 1:
+        return
+    root = math.isqrt(n)
+    if root * root == n:
+        factor_into(root, out)
+        factor_into(root, out)
+        return
+    if is_prime(n):
+        out.append(n)
+        return
+    d = pollard_brent(n)
+    factor_into(d, out)
+    factor_into(n // d, out)
+
+
+def sigma(n, cache):
+    if n in cache:
+        return cache[n]
+    rest = n
+    counts = Counter()
+    for product, group in CHUNKS:
+        if rest == 1 or group[0] * group[0] > rest:
+            break
+        if math.gcd(rest, product) == 1:
+            continue
+        for p in group:
+            if p * p > rest:
+                break
+            while rest % p == 0:
+                counts[p] += 1
+                rest //= p
+    if rest > 1:
+        factors = []
+        factor_into(rest, factors)
+        counts.update(factors)
+    total = 1
+    for p, e in counts.items():
+        total *= (pow(p, e + 1) - 1) // (p - 1)
+    cache[n] = total
+    return total
+
+
+def solve_text(text):
+    values = [int(tok) for tok in text.split()]
+    if not values:
+        return ""
+    count = values[0]
+    numbers = values[1:1 + count]
+    cache = {}
+    return "\n".join(str(sigma(x, cache)) for x in numbers) + "\n"
 
 
 def main():
-    trader = Trader()
-    for raw in sys.stdin:
-        raw = raw.strip()
-        if not raw:
-            continue
-        msg = json.loads(raw)
-        if msg.get("type") == "batch":
-            sys.stdout.write(json.dumps(
-                {"type": "reply", "seq": msg["seq"],
-                 "orders": trader.act(msg)}, separators=(",", ":")) + "\n")
-            sys.stdout.flush()
-        elif msg.get("type") == "done":
-            return
+    inputs = []
+    if os.path.isdir("/input"):
+        inputs = sorted(f for f in os.listdir("/input")
+                        if f.endswith(".in"))
+    if inputs:
+        os.makedirs("/output", exist_ok=True)
+        for name in inputs:
+            with open(os.path.join("/input", name), encoding="utf-8") as fh:
+                result = solve_text(fh.read())
+            out_name = name[:-3] + ".out"
+            with open(os.path.join("/output", out_name), "w",
+                      encoding="utf-8") as fh:
+                fh.write(result)
+    else:
+        sys.stdout.write(solve_text(sys.stdin.read()))
 
 
 if __name__ == "__main__":
