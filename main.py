@@ -1,156 +1,213 @@
-"""Solana hourly bars bot: slow momentum rotation, capital first.
+"""Pump.fun 6h paper bot: buy confirmed early momentum, exit fast.
 
-Protocol agent-fun/bars-replay/v1: newline JSON in (hello, batch, done),
-one reply per batch out. Orders fill at the next bar's open, so the bot
-rebalances only every six bars and never stacks pending orders.
-
-Strategy: rank the seven symbols by 6h/18h momentum per unit of hourly
-volatility, hold the best three at about 24% of equity each while their
-18h trend is positive, sit in cash when nothing trends up, and cut any
-position that falls 8% below its average cost. Slow rotation keeps the
-15 bps round-trip cost small against hourly moves, and three 24% slots
-stay inside the 25% per-symbol cap while keeping real market exposure.
+Protocol agent-fun/replay/v2, newline JSON. Capital is 10 SOL, at most
+five open positions, an order may not exceed 1% of a curve's real SOL
+reserve, and the guardrails ask for 20 distinct mints with drawdown
+under 50%. Round-trip fees are roughly 2.5% plus transaction fees, so
+this bot trades small (about 0.2 SOL), only where many distinct buyers
+are already pushing price up through a curve with real liquidity, and
+it leaves on a fixed profit, a fixed loss, a stall, or a sell wave.
 """
 
 import json
-import math
 import sys
+from collections import deque
 
-REBALANCE_EVERY = 6
-TARGET_WEIGHT = 0.24
-MAX_HOLDINGS = 3
-STOP_LOSS = 0.08
-MIN_HISTORY = 19
+SOL = 1_000_000_000
+MAX_POSITIONS = 5
+TARGET_DISTINCT = 24
+
+
+class Mint:
+    __slots__ = ("first_slot", "first_price", "price", "reserve", "trades",
+                 "buyers", "sellers", "buy_sol", "sell_sol", "recent",
+                 "last_slot", "creator", "creator_sold")
+
+    def __init__(self, slot, price, reserve, creator):
+        self.first_slot = slot
+        self.first_price = price
+        self.price = price
+        self.reserve = reserve
+        self.trades = 0
+        self.buyers = set()
+        self.sellers = set()
+        self.buy_sol = 0
+        self.sell_sol = 0
+        self.recent = deque(maxlen=24)  # (is_buy, lamports)
+        self.last_slot = slot
+        self.creator = creator
+        self.creator_sold = False
 
 
 class Bot:
     def __init__(self):
-        self.symbols = []
-        self.scales = {}
-        self.closes = {}
-        self.bar = -1
-        self.last_rebalance = -REBALANCE_EVERY
+        self.mints = {}
+        self.bought = set()
+        self.pending = set()
+        self.entry_slot = {}
+        self.entry_price = {}
+        self.peak_price = {}
         self.order_no = 0
+        self.start_slot = None
 
-    def on_hello(self, msg):
-        for entry in msg["symbols"]:
-            name = entry["symbol"]
-            self.symbols.append(name)
-            self.scales[name] = (entry["price_scale"], entry["qty_scale"])
-            self.closes[name] = []
+    def observe(self, event):
+        mint = event["mint"]
+        slot = int(event.get("slot") or 0)
+        if event["event"] == "CreateEvent":
+            if mint not in self.mints:
+                vt = int(event["virtual_token_reserves"]) or 1
+                vs = int(event["virtual_sol_reserves"])
+                self.mints[mint] = Mint(slot, vs / vt,
+                                        int(event["real_sol_reserves"]),
+                                        event.get("creator"))
+            return
+        if event["event"] != "TradeEvent":
+            return
+        vt = int(event["virtual_token_reserves"]) or 1
+        vs = int(event["virtual_sol_reserves"])
+        state = self.mints.get(mint)
+        if state is None:
+            state = Mint(slot, vs / vt, int(event["real_sol_reserves"]),
+                         event.get("creator"))
+            self.mints[mint] = state
+        state.price = vs / vt
+        state.reserve = int(event["real_sol_reserves"])
+        state.trades += 1
+        state.last_slot = slot
+        amount = int(event["sol_amount"])
+        if event["is_buy"]:
+            state.buyers.add(event["user"])
+            state.buy_sol += amount
+        else:
+            state.sellers.add(event["user"])
+            state.sell_sol += amount
+            if event["user"] == state.creator:
+                state.creator_sold = True
+        state.recent.append((bool(event["is_buy"]), amount))
 
-    def score(self, name):
-        """Momentum per unit volatility, or None if trend is down."""
-        hist = self.closes[name]
-        if len(hist) < MIN_HISTORY or hist[-1] <= 0:
-            return None
-        ret6 = hist[-1] / hist[-7] - 1.0
-        ret18 = hist[-1] / hist[-19] - 1.0
-        if ret18 <= 0.0:
-            return None
-        rets = [hist[i] / hist[i - 1] - 1.0
-                for i in range(len(hist) - 18, len(hist)) if hist[i - 1] > 0]
-        mean = sum(rets) / len(rets)
-        var = sum((r - mean) ** 2 for r in rets) / len(rets)
-        vol = math.sqrt(var) + 0.002
-        return (0.6 * ret6 + 0.4 * ret18) / vol
-
-    def position_value(self, name, qty_units):
-        price_scale, qty_scale = self.scales[name]
-        price = self.closes[name][-1] if self.closes[name] else 0
-        return qty_units * price / (10 ** (price_scale + qty_scale - 6))
+    def entry_ok(self, mint, slot):
+        s = self.mints[mint]
+        if mint in self.bought or mint in self.pending or s.creator_sold:
+            return False
+        age = slot - s.first_slot
+        if age < 25 or age > 9000:
+            return False
+        if not (4 * SOL <= s.reserve <= 70 * SOL):
+            return False
+        if s.trades < 10 or len(s.buyers) < 6:
+            return False
+        if s.first_price <= 0:
+            return False
+        gain = s.price / s.first_price - 1.0
+        if not (0.12 <= gain <= 1.10):
+            return False
+        recent_buy = sum(a for b, a in s.recent if b)
+        recent_sell = sum(a for b, a in s.recent if not b)
+        if recent_buy < 2 * max(1, recent_sell):
+            return False
+        if recent_buy < SOL // 2:
+            return False
+        # Late in the window with the distinct-mint guardrail unmet,
+        # accept a little less confirmation rather than fail the gate.
+        if self.start_slot is not None and slot - self.start_slot > 36000:
+            return len(self.bought) < TARGET_DISTINCT or gain >= 0.2
+        return True
 
     def decide(self, msg):
-        self.bar += 1
-        for bar in msg["bars"]:
-            self.closes[bar["symbol"]].append(int(bar["c"]))
+        slot = int(msg["slot"])
+        if self.start_slot is None:
+            self.start_slot = slot
+        for event in msg["events"]:
+            self.observe(event)
+        for fill in msg["fills"]:
+            self.pending.discard(fill["mint"])
+            if fill["status"] == "filled" and fill["side"] == "buy":
+                self.bought.add(fill["mint"])
+                self.entry_slot[fill["mint"]] = slot
+                state = self.mints.get(fill["mint"])
+                if state:
+                    self.entry_price[fill["mint"]] = state.price
+                    self.peak_price[fill["mint"]] = state.price
         account = msg["account"]
-        equity = int(account["equity_quote_units"])
-        cash = int(account["cash_quote_units"])
-        held = {p["symbol"]: p for p in account["positions"]
-                if int(p["qty"]) > 0}
+        cash = int(account["cash_lamports"])
+        held = {p["mint"]: p for p in account["positions"]
+                if int(p["token_amount"]) > 0}
+        if slot % 5000 < 50 and len(self.mints) > 4000:
+            # Six hours of launches would otherwise grow without bound;
+            # stale curves can no longer pass the age window anyway.
+            self.mints = {m: s for m, s in self.mints.items()
+                          if m in held or slot - s.last_slot <= 12000}
         orders = []
 
-        def sell(name, qty_units):
+        def sell(mint, amount):
             self.order_no += 1
-            orders.append({
-                "side": "sell",
-                "client_id": f"s{self.order_no}",
-                "symbol": name,
-                "qty": str(int(qty_units)),
-                "max_slippage_bps": 60,
-            })
+            self.pending.add(mint)
+            orders.append({"side": "sell", "client_id": f"s{self.order_no}",
+                           "mint": mint, "token_amount": str(int(amount)),
+                           "max_slippage_bps": 800})
 
-        # Stop-loss first, every bar, regardless of the rebalance clock.
-        stopped = set()
-        for name, pos in sorted(held.items()):
-            qty = int(pos["qty"])
-            cost = int(pos["cost_quote_units"])
-            if cost > 0 and self.position_value(name, qty) < cost * (1 - STOP_LOSS):
-                sell(name, qty)
-                stopped.add(name)
-        if stopped:
-            return orders
-        if self.bar - self.last_rebalance < REBALANCE_EVERY:
-            return orders
-        if any(len(self.closes[s]) < MIN_HISTORY for s in self.symbols):
-            return orders
-        self.last_rebalance = self.bar
-
-        scored = {}
-        for name in self.symbols:
-            value = self.score(name)
-            if value is not None:
-                # Incumbents get a small bonus: swapping a holding costs
-                # two fills, so a challenger must win clearly, not narrowly.
-                scored[name] = value * (1.25 if name in held else 1.0)
-        ranked = sorted(((v, s) for s, v in scored.items()), reverse=True)
-        targets = {name for _, name in ranked[:MAX_HOLDINGS]}
-        for name, pos in sorted(held.items()):
-            if name not in targets:
-                sell(name, int(pos["qty"]))
+        for mint, pos in sorted(held.items()):
+            if mint in self.pending:
+                continue
+            state = self.mints.get(mint)
+            if state is None:
+                continue
+            entry = self.entry_price.get(mint, state.price)
+            if entry <= 0:
+                continue
+            self.peak_price[mint] = max(self.peak_price.get(mint, entry),
+                                        state.price)
+            change = state.price / entry - 1.0
+            from_peak = state.price / self.peak_price[mint] - 1.0
+            held_slots = slot - self.entry_slot.get(mint, slot)
+            recent_sell = sum(a for b, a in state.recent if not b)
+            recent_buy = sum(a for b, a in state.recent if b)
+            if (change >= 0.38 or change <= -0.18 or from_peak <= -0.16
+                    or held_slots > 2400
+                    or (held_slots > 300 and recent_sell > 2 * recent_buy
+                        and recent_sell > SOL // 4)):
+                sell(mint, int(pos["token_amount"]))
         if orders:
-            # Let sells fill at the next open, then buy replacements two
-            # bars later instead of sitting in cash for a full cycle.
-            self.last_rebalance = self.bar - REBALANCE_EVERY + 2
             return orders
-        target_value = equity * TARGET_WEIGHT
-        for _, name in ranked[:MAX_HOLDINGS]:
-            current = 0.0
-            if name in held:
-                current = self.position_value(name, int(held[name]["qty"]))
-            want = int(target_value - current)
-            want = min(want, cash - equity // 20)
-            if want >= 2_000_000:  # at least 2 USDC, above the 1 USDC floor
-                self.order_no += 1
-                orders.append({
-                    "side": "buy",
-                    "client_id": f"b{self.order_no}",
-                    "symbol": name,
-                    "notional_quote_units": str(want),
-                    "max_slippage_bps": 60,
-                })
-                cash -= want
+
+        room = MAX_POSITIONS - len(held) - len(self.pending)
+        if room <= 0 or cash < SOL // 2:
+            return orders
+        candidates = []
+        for mint, state in self.mints.items():
+            if self.entry_ok(mint, slot):
+                strength = (len(state.buyers) * 2 + state.trades
+                            + state.buy_sol / SOL)
+                candidates.append((strength, mint))
+        candidates.sort(reverse=True)
+        for _, mint in candidates[:room]:
+            state = self.mints[mint]
+            size = min(220_000_000, int(state.reserve * 0.008),
+                       cash // 8)
+            if size < 20_000_000:
+                continue
+            self.order_no += 1
+            self.pending.add(mint)
+            cash -= size
+            orders.append({"side": "buy", "client_id": f"b{self.order_no}",
+                           "mint": mint, "quote_lamports": str(size),
+                           "max_slippage_bps": 600})
         return orders
 
 
 def main():
     bot = Bot()
-    out = sys.stdout
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
         msg = json.loads(line)
-        kind = msg.get("type")
-        if kind == "hello":
-            bot.on_hello(msg)
-        elif kind == "batch":
-            orders = bot.decide(msg)
-            reply = {"type": "reply", "seq": msg["seq"], "orders": orders}
-            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
-            out.flush()
-        elif kind == "done":
+        if msg.get("type") == "batch":
+            reply = {"type": "reply", "seq": msg["seq"],
+                     "orders": bot.decide(msg)}
+            sys.stdout.write(json.dumps(reply, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+        elif msg.get("type") == "done":
             break
 
 
